@@ -1,18 +1,20 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
-const ROWS = 80;
-const COLS = 80;
-const INTERVAL = 10;
-const SIZE = 8;
+const COLS = 200;
+const ROWS = 200;
+const INTERVAL = 1;
+const SIZE = 4;
 
-function* bubble(items: number[]) {
+type Pixel = { r: number; g: number; b: number; luminance: number };
+
+function* bubble(items: Pixel[]) {
   const arr = [...items];
 
   for (let pass = 0; pass < arr.length - 1; pass++) {
     let swapped = false;
 
     for (let i = 0; i < arr.length - 1 - pass; i++) {
-      if (arr[i] > arr[i + 1]) {
+      if (arr[i].luminance < arr[i + 1].luminance) {
         const tmp = arr[i + 1];
         arr[i + 1] = arr[i];
         arr[i] = tmp;
@@ -27,44 +29,60 @@ function* bubble(items: number[]) {
   return arr;
 }
 
-function randomGrid(rows: number, cols: number) {
-  return Array.from({ length: cols }, () =>
-    Array.from({ length: rows }, () => Math.floor(Math.random() * 360))
-  );
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = src;
+  });
 }
 
-function hslToRgb(h: number, s: number, l: number) {
-  s /= 100;
-  l /= 100;
-  const a = s * Math.min(l, 1 - l);
-  const f = (n: number) => {
-    const k = (n + h / 30) % 12;
-    return l - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
-  };
-  return [
-    Math.round(f(0) * 255),
-    Math.round(f(8) * 255),
-    Math.round(f(4) * 255),
-  ];
+function fileToImage(file: File): Promise<HTMLImageElement> {
+  return loadImage(URL.createObjectURL(file));
+}
+
+// converts our image to the grid
+function imageToGrid(
+  image: HTMLImageElement,
+  cols: number,
+  rows: number
+): Pixel[][] {
+  const canvas = document.createElement("canvas");
+  canvas.width = cols;
+  canvas.height = rows;
+  const ctx = canvas.getContext("2d")!;
+  ctx.drawImage(image, 0, 0, cols, rows);
+
+  const { data } = ctx.getImageData(0, 0, cols, rows);
+
+  return Array.from({ length: cols }, (_, col) =>
+    Array.from({ length: rows }, (_, row) => {
+      const idx = (row * cols + col) * 4;
+      const [r, g, b] = [data[idx], data[idx + 1], data[idx + 2]];
+      return { r, g, b, luminance: 0.299 * r + 0.587 * g + 0.114 * b };
+    })
+  );
 }
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const gridRef = useRef<number[][]>(randomGrid(ROWS, COLS));
-  const generatorsRef = useRef<Generator<number[], number[]>[]>([]);
+  const imageRef = useRef<HTMLImageElement | null>(null);
+  const gridRef = useRef<Pixel[][] | null>(null);
+  const generatorsRef = useRef<Generator<Pixel[], Pixel[]>[]>([]);
   const [isRunning, setIsRunning] = useState(false);
+  const [hasImage, setHasImage] = useState(false);
 
   function drawGrid() {
     const ctx = canvasRef.current?.getContext("2d");
-    if (!ctx) return;
+    if (!ctx || !gridRef.current) return;
 
     const imageData = ctx.createImageData(COLS * SIZE, ROWS * SIZE);
     const data = imageData.data;
 
     for (let col = 0; col < COLS; col++) {
       for (let row = 0; row < ROWS; row++) {
-        const hue = gridRef.current[col][row];
-        const [r, g, b] = hslToRgb(hue, 70, 50);
+        const { r, g, b } = gridRef.current[col][row];
 
         for (let py = 0; py < SIZE; py++) {
           for (let px = 0; px < SIZE; px++) {
@@ -83,12 +101,38 @@ export default function App() {
     ctx.putImageData(imageData, 0, 0);
   }
 
-  useEffect(() => {
-    drawGrid();
-  }, []);
+  async function setImage(img: HTMLImageElement) {
+    setIsRunning(false);
+    imageRef.current = img;
+    gridRef.current = imageToGrid(img, COLS, ROWS);
+    if (hasImage) {
+      drawGrid();
+    } else {
+      setHasImage(true);
+    }
+  }
+
+  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImage(await fileToImage(file));
+  }
+
+  async function loadMona() {
+    setImage(await loadImage("/mona.jpg"));
+  }
+  const initMona = useEffectEvent(loadMona);
 
   useEffect(() => {
-    if (!isRunning) return;
+    if (!hasImage) {
+      initMona();
+    } else {
+      drawGrid();
+    }
+  }, [hasImage]);
+
+  useEffect(() => {
+    if (!isRunning || !gridRef.current) return;
 
     generatorsRef.current = gridRef.current.map(col => bubble(col));
 
@@ -99,7 +143,7 @@ export default function App() {
         const result = generatorsRef.current[i].next();
         if (!result.done) {
           anyActive = true;
-          gridRef.current[i] = result.value;
+          gridRef.current![i] = result.value;
         }
       }
 
@@ -115,22 +159,42 @@ export default function App() {
 
   const handleStart = () => setIsRunning(true);
   const handleReset = () => {
+    if (!imageRef.current) return;
     setIsRunning(false);
-    gridRef.current = randomGrid(ROWS, COLS);
+    gridRef.current = imageToGrid(imageRef.current, COLS, ROWS);
     drawGrid();
   };
 
   return (
-    <div style={{ padding: 20 }}>
+    <div style={{ padding: 20, textAlign: "center" }}>
       <div style={{ marginBottom: 20 }}>
-        <button onClick={handleStart} disabled={isRunning}>
+        <input type="file" accept="image/*" onChange={handleFileChange} />
+        <button
+          onClick={handleStart}
+          disabled={isRunning || !hasImage}
+          style={{ marginLeft: 10 }}
+        >
           Start
         </button>
-        <button onClick={handleReset} style={{ marginLeft: 10 }}>
+        <button
+          onClick={handleReset}
+          disabled={!hasImage}
+          style={{ marginLeft: 10 }}
+        >
           Reset
         </button>
+        <button onClick={loadMona} style={{ marginLeft: 10 }}>
+          Mona
+        </button>
       </div>
-      <canvas ref={canvasRef} width={COLS * SIZE} height={ROWS * SIZE} />
+      {hasImage && (
+        <canvas
+          ref={canvasRef}
+          width={COLS * SIZE}
+          height={ROWS * SIZE}
+          style={{ maxHeight: "100vh", maxWidth: "100vw" }}
+        />
+      )}
     </div>
   );
 }
